@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func main() {
@@ -63,7 +65,36 @@ func main() {
 	minKey.SetString(selectedRange.Min[2:], 16) // Remove 0x prefix
 	maxKey.SetString(selectedRange.Max[2:], 16) // Remove 0x prefix
 
-	searchForPrivateKey(minKey, maxKey, targetHash160)
+	// Load previously searched intervals so this run skips them.
+	progress := loadProgress(walletNum)
+	if n := len(progress.Searched); n > 0 {
+		fmt.Printf("%sLoaded %d previously searched interval(s) from %s%s\n",
+			ColorCyan, n, progressFilePath(walletNum), ColorReset)
+	}
+
+	// stopCh is closed when the user presses Ctrl+C, allowing a graceful save.
+	stopCh := make(chan struct{})
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		<-sigCh
+		fmt.Printf("\n%sInterrupt received — stopping and saving progress...%s\n", ColorYellow, ColorReset)
+		close(stopCh)
+	}()
+
+	covered := searchForPrivateKey(minKey, maxKey, targetHash160, progress.Searched, stopCh)
+
+	// Merge this run's intervals into the saved progress file.
+	if len(covered) > 0 {
+		progress.Searched = appendAndMerge(progress.Searched, covered)
+		if err := saveProgress(progress); err != nil {
+			fmt.Printf("%sWarning: could not save progress: %v%s\n", ColorRed, err, ColorReset)
+		} else {
+			fmt.Printf("%sProgress saved to %s (%d interval(s) total).%s\n",
+				ColorCyan, progressFilePath(walletNum), len(progress.Searched), ColorReset)
+		}
+	}
 }
 
 

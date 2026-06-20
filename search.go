@@ -48,15 +48,15 @@ func newHash160er() *hash160er {
 }
 
 // compute returns the hash160 of the compressed public key (0x02/0x03 || x).
-// The returned slice is backed by the receiver and is only valid until the
-// next call.
-func (h *hash160er) compute(oddY bool, x *[32]byte) []byte {
+// x must be normalized. The returned slice is backed by the receiver and is
+// only valid until the next call.
+func (h *hash160er) compute(oddY bool, x *btcec.FieldVal) []byte {
 	if oddY {
 		h.pubkey[0] = 0x03
 	} else {
 		h.pubkey[0] = 0x02
 	}
-	copy(h.pubkey[1:], x[:])
+	x.PutBytesUnchecked(h.pubkey[1:])
 
 	h.sha.Reset()
 	h.sha.Write(h.pubkey[:])
@@ -67,101 +67,179 @@ func (h *hash160er) compute(oddY bool, x *[32]byte) []byte {
 	return h.rmd.Sum(h.out[:0])
 }
 
-// laneSet holds a batch of curve points that are advanced together. Each
-// advance() step adds G to every point (a single EC addition per key instead
-// of a full scalar multiplication), and forEachHash() converts the whole batch
-// to affine coordinates using one shared modular inversion.
+// laneSet holds a batch of curve points kept in affine coordinates and advanced
+// together. Each advance() step adds G to every point using affine point
+// addition, batching the one expensive modular inversion across the whole set
+// (Montgomery's trick) so the per-key cost is just a few field multiplications.
+// Because points are already affine, forEachHash() needs no field math at all.
 type laneSet struct {
-	pts    []btcec.JacobianPoint
-	zinv   []btcec.FieldVal
-	prefix []btcec.FieldVal
+	xs     []btcec.FieldVal // affine X, normalized
+	ys     []btcec.FieldVal // affine Y, normalized
+	den    []btcec.FieldVal // scratch: X_i - gx, then consumed by the inversion
+	inv    []btcec.FieldVal // scratch: 1 / den_i
+	prefix []btcec.FieldVal // scratch: running products for batch inversion
 }
 
-// newLaneSet seeds one point per base key with a full scalar multiplication.
-// This is the only place full scalar mults happen; everything after is
-// incremental.
+// newLaneSet seeds one point per base key with a full scalar multiplication,
+// stored in affine coordinates. This is the only place full scalar mults
+// happen; everything after is incremental affine addition.
 func newLaneSet(baseKeys []*big.Int) *laneSet {
 	n := len(baseKeys)
 	ls := &laneSet{
-		pts:    make([]btcec.JacobianPoint, n),
-		zinv:   make([]btcec.FieldVal, n),
+		xs:     make([]btcec.FieldVal, n),
+		ys:     make([]btcec.FieldVal, n),
+		den:    make([]btcec.FieldVal, n),
+		inv:    make([]btcec.FieldVal, n),
 		prefix: make([]btcec.FieldVal, n),
 	}
 	var k btcec.ModNScalar
+	var p btcec.JacobianPoint
 	for j, key := range baseKeys {
 		k.SetByteSlice(padPrivateKey(key.Bytes(), 32))
-		btcec.ScalarBaseMultNonConst(&k, &ls.pts[j])
+		btcec.ScalarBaseMultNonConst(&k, &p)
+		p.ToAffine()
+		ls.xs[j].Set(&p.X)
+		ls.xs[j].Normalize()
+		ls.ys[j].Set(&p.Y)
+		ls.ys[j].Normalize()
 	}
 	return ls
 }
 
-// forEachHash converts every point in the batch to affine coordinates using a
-// single field inversion (Montgomery's trick) and invokes fn with each lane's
-// hash160. It stops early and returns true if fn returns true.
+// newConsecutiveLaneSet seeds n points at base, base+1, ..., base+n-1.
+// After tick advance() steps every key in [base, base+n-1+tick] is covered,
+// so the worker's progress can be recorded as a single contiguous interval.
+func newConsecutiveLaneSet(base *big.Int, n int) *laneSet {
+	keys := make([]*big.Int, n)
+	for i := range keys {
+		keys[i] = new(big.Int).Add(base, big.NewInt(int64(i)))
+	}
+	return newLaneSet(keys)
+}
+
+// forEachHash invokes fn with each lane's hash160. The points are already in
+// affine coordinates, so this only hashes — no field arithmetic. It stops early
+// and returns true if fn returns true.
 func (ls *laneSet) forEachHash(h *hash160er, fn func(lane int, h160 []byte) bool) bool {
-	n := len(ls.pts)
-
-	// Forward pass: prefix[j] = product of Z[0..j-1]; acc = product of all Z.
-	// Points at infinity (Z==0, astronomically unlikely) are skipped so they
-	// don't zero out the shared product.
-	var acc btcec.FieldVal
-	acc.SetInt(1)
-	for j := 0; j < n; j++ {
-		ls.prefix[j].Set(&acc)
-		z := &ls.pts[j].Z
-		if z.IsZero() {
-			continue
-		}
-		z.Normalize()
-		acc.Mul(z)
-	}
-
-	// One inversion for the whole batch: acc = 1 / product(Z).
-	acc.Normalize()
-	acc.Inverse()
-
-	// Backward pass: recover each individual 1/Z[j].
-	for j := n - 1; j >= 0; j-- {
-		z := &ls.pts[j].Z
-		if z.IsZero() {
-			continue
-		}
-		ls.zinv[j].Mul2(&acc, &ls.prefix[j])
-		acc.Mul(z)
-	}
-
-	// Derive affine x (and y parity) per lane, then hash and test.
-	var x, y, zinv2, zinv3 btcec.FieldVal
-	for j := 0; j < n; j++ {
-		if ls.pts[j].Z.IsZero() {
-			continue
-		}
-		zinv2.SquareVal(&ls.zinv[j])
-		x.Mul2(&ls.pts[j].X, &zinv2).Normalize()
-		zinv3.Mul2(&zinv2, &ls.zinv[j])
-		y.Mul2(&ls.pts[j].Y, &zinv3).Normalize()
-
-		if fn(j, h.compute(y.IsOdd(), x.Bytes())) {
+	for j := range ls.xs {
+		if fn(j, h.compute(ls.ys[j].IsOdd(), &ls.xs[j])) {
 			return true
 		}
 	}
 	return false
 }
 
-// advance adds G to every point in the batch (one EC addition per lane).
+// advance adds the (affine) generator g to every point in the batch. It uses
+// the affine addition formula, whose only expensive step — inverting the
+// x-difference denominator — is amortized over the whole batch with a single
+// field inversion via Montgomery's trick.
 func (ls *laneSet) advance(g *btcec.JacobianPoint) {
-	var tmp btcec.JacobianPoint
-	for j := range ls.pts {
-		btcec.AddNonConst(&ls.pts[j], g, &tmp)
-		ls.pts[j].Set(&tmp)
+	n := len(ls.xs)
+
+	var gx, gy, neggx, neggy btcec.FieldVal
+	gx.Set(&g.X)
+	gx.Normalize()
+	gy.Set(&g.Y)
+	gy.Normalize()
+	neggx.NegateVal(&gx, 1)
+	neggy.NegateVal(&gy, 1)
+
+	// Forward pass: den[j] = X_j - gx; prefix[j] = product of den[0..j-1];
+	// acc accumulates the product of all (non-zero) denominators. A zero
+	// denominator means this lane sits exactly on ±G (probability ~2^-256);
+	// it's skipped here and handled by the slow path below.
+	var acc btcec.FieldVal
+	acc.SetInt(1)
+	for j := 0; j < n; j++ {
+		ls.den[j].Add2(&ls.xs[j], &neggx)
+		ls.den[j].Normalize()
+		ls.prefix[j].Set(&acc)
+		if ls.den[j].IsZero() {
+			continue
+		}
+		acc.Mul(&ls.den[j])
 	}
+
+	// One inversion for the whole batch: acc = 1 / product(den).
+	acc.Inverse()
+
+	// Backward pass: recover each individual inv[j] = 1 / den[j].
+	for j := n - 1; j >= 0; j-- {
+		if ls.den[j].IsZero() {
+			continue
+		}
+		ls.inv[j].Mul2(&acc, &ls.prefix[j])
+		acc.Mul(&ls.den[j])
+	}
+
+	// Per lane: (x', y') = P_j + G via the affine slope formula.
+	//   lambda = (y_j - gy) / (x_j - gx)
+	//   x'     = lambda^2 - x_j - gx
+	//   y'     = lambda*(x_j - x') - y_j
+	var num, lambda, lambda2, t, negx, newx, newy btcec.FieldVal
+	for j := 0; j < n; j++ {
+		if ls.den[j].IsZero() {
+			ls.advanceDegenerate(j, g)
+			continue
+		}
+
+		num.Add2(&ls.ys[j], &neggy)       // y_j - gy
+		lambda.Mul2(&num, &ls.inv[j])     // lambda
+		lambda2.SquareVal(&lambda)        // lambda^2
+
+		negx.NegateVal(&ls.xs[j], 1)      // -x_j
+		newx.Set(&lambda2)
+		newx.Add(&negx).Add(&neggx)       // lambda^2 - x_j - gx
+		newx.Normalize()
+
+		t.NegateVal(&newx, 1)             // -x'
+		t.Add(&ls.xs[j])                  // x_j - x'
+		newy.Mul2(&lambda, &t)            // lambda*(x_j - x')
+		t.NegateVal(&ls.ys[j], 1)         // -y_j
+		newy.Add(&t)                      // - y_j
+		newy.Normalize()
+
+		ls.xs[j].Set(&newx)
+		ls.ys[j].Set(&newy)
+	}
+}
+
+// advanceDegenerate handles the astronomically unlikely lane that lands exactly
+// on +G or -G (a zero x-difference, where the affine slope formula divides by
+// zero) by falling back to the library's general Jacobian addition.
+func (ls *laneSet) advanceDegenerate(j int, g *btcec.JacobianPoint) {
+	var p, r btcec.JacobianPoint
+	p.X.Set(&ls.xs[j])
+	p.Y.Set(&ls.ys[j])
+	p.Z.SetInt(1)
+	btcec.AddNonConst(&p, g, &r)
+	if r.Z.IsZero() {
+		// P == -G: the sum is the point at infinity. Reseed this lane to G so
+		// it keeps producing valid hashes (continuity is irrelevant at 2^-256).
+		ls.xs[j].Set(&g.X)
+		ls.xs[j].Normalize()
+		ls.ys[j].Set(&g.Y)
+		ls.ys[j].Normalize()
+		return
+	}
+	r.ToAffine()
+	ls.xs[j].Set(&r.X)
+	ls.xs[j].Normalize()
+	ls.ys[j].Set(&r.Y)
+	ls.ys[j].Normalize()
 }
 
 // searchForPrivateKey searches for a private key whose compressed public key
 // hashes to targetHash160, within [minKey, maxKey], using one goroutine per CPU
 // core. Each worker walks a contiguous slice of the range from a shared random
 // offset, advancing a batch of lanes with incremental point addition.
-func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
+//
+// excluded lists intervals already searched in previous runs; new random start
+// points are drawn only from the complement. stopCh, when closed, triggers a
+// graceful stop so progress can be saved.
+//
+// Returns the intervals actually searched in this run.
+func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte, excluded []Interval, stopCh <-chan struct{}) []Interval {
 	numWorkers := runtime.NumCPU()
 	if numWorkers < 1 {
 		numWorkers = 1
@@ -183,19 +261,36 @@ func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 	for numWorkers > 1 && totalLanes(lanes, numWorkers).Cmp(rangeLen) > 0 {
 		numWorkers--
 	}
-	nLanes := numWorkers * lanes
+	// Compute which sub-intervals of [minKey, maxKey] haven't been searched yet,
+	// then draw each worker's base key from those free regions only.
+	excBig := toBigIvs(excluded)
+	excMerged := mergeIntervals(excBig)
+	free := freeIntervals(excMerged, minKey, maxKey)
+	if len(free) == 0 {
+		fmt.Printf("%sEntire range already searched — ignoring previous progress and searching from scratch.%s\n", ColorYellow, ColorReset)
+		free = []bigIv{{new(big.Int).Set(minKey), new(big.Int).Set(maxKey)}}
+	}
 
-	// Give every lane its own uniformly-random starting key drawn from the whole
-	// [minKey, maxKey] range; each lane then advances forward from its own point.
-	// This makes every run sample genuinely random regions of the range instead
-	// of always beginning near minKey.
-	bases := make([]*big.Int, nLanes)
+	// maxBase ensures the consecutive block [base, base+lanes-1] fits within range.
+	maxBase := new(big.Int).Sub(maxKey, big.NewInt(int64(lanes-1)))
+	if maxBase.Cmp(minKey) < 0 {
+		maxBase.Set(minKey)
+	}
+
+	bases := make([]*big.Int, numWorkers)
 	for i := range bases {
-		off, err := rand.Int(rand.Reader, rangeLen)
-		if err != nil {
-			off = big.NewInt(0)
+		key := randomKeyFromFree(free)
+		if key == nil {
+			off, err := rand.Int(rand.Reader, rangeLen)
+			if err != nil {
+				off = big.NewInt(0)
+			}
+			key = new(big.Int).Add(off, minKey)
 		}
-		bases[i] = off.Add(off, minKey)
+		if key.Cmp(maxBase) > 0 {
+			key.Set(maxBase)
+		}
+		bases[i] = key
 	}
 
 	// maxTickWithinRange reports how many forward steps a lane may take before
@@ -215,30 +310,48 @@ func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 
 	// Coordination state.
 	var (
-		found     atomic.Bool
-		totalIter int64
-		lastTick  atomic.Int64
-		resultMu  sync.Mutex
-		foundKey  []byte
-		foundH    []byte
-		wg        sync.WaitGroup
+		found    atomic.Bool
+		stopFlag atomic.Bool // set when stopCh is closed
+		resultMu sync.Mutex
+		foundKey []byte
+		foundH   []byte
+		wg       sync.WaitGroup
 		closeOnce sync.Once
 		doneCh    = make(chan struct{})
 	)
+	var totalIter int64
+
+	// workerTicks[w] tracks the last tick reached by worker w, used to record
+	// covered intervals when the search stops.
+	workerTicks := make([]*atomic.Int64, numWorkers)
+	for i := range workerTicks {
+		workerTicks[i] = new(atomic.Int64)
+	}
+
 	signalDone := func() { closeOnce.Do(func() { close(doneCh) }) }
+
+	// Bridge the external stop signal into stopFlag so workers notice it.
+	go func() {
+		select {
+		case <-stopCh:
+			stopFlag.Store(true)
+			signalDone()
+		case <-doneCh:
+		}
+	}()
 
 	startTime := time.Now()
 
 	// Progress reporter.
 	go func() {
-		for !found.Load() {
+		for !found.Load() && !stopFlag.Load() {
 			time.Sleep(10 * time.Second)
-			if found.Load() {
+			if found.Load() || stopFlag.Load() {
 				return
 			}
 			it := atomic.LoadInt64(&totalIter)
 			kps := float64(it) / time.Since(startTime).Seconds()
-			lastKey := new(big.Int).Add(firstLaneBase, big.NewInt(lastTick.Load()))
+			lastKey := new(big.Int).Add(firstLaneBase, big.NewInt(workerTicks[0].Load()))
 			fmt.Printf("%sChecked %d keys (%.2f keys/sec) - Last key: %s%s\n",
 				ColorCyan, it, kps, hex.EncodeToString(lastKey.Bytes()), ColorReset)
 		}
@@ -250,41 +363,31 @@ func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 		go func(w int) {
 			defer wg.Done()
 
-			baseKeys := bases[w*lanes : (w+1)*lanes]
-			maxTicks := make([]int64, lanes)
-			unbounded := false
-			var maxTick int64
-			for j, b := range baseKeys {
-				mt := maxTickWithinRange(b)
-				maxTicks[j] = mt
-				if mt < 0 {
-					unbounded = true
-				} else if mt > maxTick {
-					maxTick = mt
-				}
-			}
+			base := bases[w]
+			mt := maxTickWithinRange(base)
+			unbounded := mt < 0
 
-			ls := newLaneSet(baseKeys)
+			ls := newConsecutiveLaneSet(base, lanes)
 			h := newHash160er()
 			g := generatorPoint()
 
 			for tick := int64(0); ; tick++ {
-				if found.Load() {
+				if found.Load() || stopFlag.Load() {
 					return
 				}
 
 				matched := ls.forEachHash(h, func(lane int, h160 []byte) bool {
-					if maxTicks[lane] >= 0 && tick > maxTicks[lane] {
-						return false // this lane has walked past maxKey
-					}
 					if !bytes.Equal(h160, targetHash160) {
 						return false
 					}
-					key := new(big.Int).Add(baseKeys[lane], big.NewInt(tick))
+					keyVal := new(big.Int).Add(base, big.NewInt(int64(lane)+tick))
+					if keyVal.Cmp(maxKey) > 0 {
+						return false
+					}
 					resultMu.Lock()
 					if !found.Load() {
 						found.Store(true)
-						foundKey = padPrivateKey(key.Bytes(), 32)
+						foundKey = padPrivateKey(keyVal.Bytes(), 32)
 						foundH = append([]byte(nil), h160...)
 					}
 					resultMu.Unlock()
@@ -293,16 +396,14 @@ func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 				})
 
 				atomic.AddInt64(&totalIter, int64(lanes))
+				workerTicks[w].Store(tick)
 				if matched {
 					return
 				}
-				if w == 0 {
-					lastTick.Store(tick)
-				}
 
-				// Stop once every lane has walked past maxKey. Only reachable for
+				// Stop once all lanes have walked past maxKey. Only reachable for
 				// small ranges; large puzzle ranges run until a match is found.
-				if !unbounded && tick >= maxTick {
+				if !unbounded && tick >= mt {
 					return
 				}
 				ls.advance(&g)
@@ -317,6 +418,19 @@ func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 	}()
 
 	<-doneCh
+	wg.Wait() // ensure all workers have stored their final tick before we read them
+
+	// Build the list of key intervals covered in this run (one per worker).
+	covered := make([]Interval, 0, numWorkers)
+	for w := 0; w < numWorkers; w++ {
+		tick := workerTicks[w].Load()
+		base := bases[w]
+		end := new(big.Int).Add(base, big.NewInt(int64(lanes-1)+tick))
+		if end.Cmp(maxKey) > 0 {
+			end = new(big.Int).Set(maxKey)
+		}
+		covered = append(covered, toInterval(base, end))
+	}
 
 	// Report results.
 	resultMu.Lock()
@@ -335,7 +449,11 @@ func searchForPrivateKey(minKey, maxKey *big.Int, targetHash160 []byte) {
 		} else {
 			fmt.Printf("%sPrivate key saved to file: %s%s%s\n", ColorGreen, ColorBoldGreen, filename, ColorReset)
 		}
+	} else if stopFlag.Load() {
+		fmt.Printf("\n%sSearch interrupted after %d keys.%s\n", ColorYellow, atomic.LoadInt64(&totalIter), ColorReset)
 	} else {
 		fmt.Printf("\n%sNo match found after checking approximately %d keys.%s\n", ColorYellow, atomic.LoadInt64(&totalIter), ColorReset)
 	}
+
+	return covered
 }
