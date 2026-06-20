@@ -1,43 +1,58 @@
-# Bitcoin Private Key Finder
+# Bitcoin Puzzle Key Finder
 
-This Go program searches for Bitcoin private keys within a specified range that correspond to a targeted Bitcoin address.
+A Go tool for participating in the [Bitcoin Puzzle challenges](https://privatekeys.pw/puzzles/bitcoin-puzzle-tx) — 160 wallets whose private keys are constrained to known ranges, where finding the key is the intended goal.
 
-## Description
+## How it works
 
-The program works as follows:
-1. It prompts the user to enter a wallet number (1-160)
-2. It loads the corresponding range from `ranges.json` for that wallet number
-3. It then iterates through private keys in that range, converting each to a Bitcoin address
-4. It compares each generated address with the target wallet address from `wallets.json`
-5. If a match is found, it displays the private key
+1. Prompts for a wallet number (1–160)
+2. Loads the target Hash160 from `data/hash160s.json` and the key range from `data/ranges.json`
+3. Loads previously searched intervals from `data/progress_<N>.json` (if any) and draws random start points only from the uncovered regions
+4. Spawns one goroutine per CPU core; each worker holds a batch of 1024 consecutive public keys and advances them in lockstep using incremental affine point addition with a single batched modular inversion (Montgomery's trick) per step — no full scalar multiplication per key
+5. On interrupt (Ctrl+C), saves the covered intervals to `data/progress_<N>.json` so the next run skips already-searched regions
+6. On match, writes the private key to `found_key_<hash160prefix>.txt`
 
 ## Prerequisites
 
 - Go 1.18 or higher
+- Data files in `data/`: `hash160s.json`, `ranges.json` (included in the repo)
 
 ## Usage
 
-1. Make sure the `wallets.json` and `ranges.json` files are in the same directory as the executable
-2. Run the program:
-   ```
-   ./bitcoin_finder.exe
-   ```
-3. Enter a wallet number between 1 and 160 when prompted
-4. The program will start searching for matching private keys
+Run from the project root directory (data files are resolved relative to the working directory):
 
-## Compilation
+```bash
+./bitcoin_finder
+```
 
-1. Ensure you have Go 1.18 or higher installed on your system
-2. Clone this repository or download the source code
-3. Navigate to the project directory
-4. Build the executable:
-   ```
-   go build -o bitcoin_finder.exe
-   ```
-5. The compiled executable will be created in the same directory
+Enter a wallet number between 1 and 160 when prompted. Press **Ctrl+C** to stop and save progress.
 
-## Notes
+## Build
 
-- Large ranges may take significant time to process
-- The program includes a built-in limit to prevent infinite searches
-- Only active ranges (status=1) will be processed
+**Linux:**
+```bash
+go build -o bitcoin_finder .
+```
+
+**Windows cross-compile (from Linux/WSL with native Go):**
+```bash
+GOOS=windows GOARCH=amd64 go build -o bitcoin_finder.exe .
+```
+
+> **WSL note:** the Windows `go.exe` (under `/mnt/c/Program Files/Go`) cannot lock files on the Linux filesystem. Use a native Linux Go toolchain (e.g. `mise install go@1.22`) for builds inside WSL.
+
+## Run tests
+
+```bash
+go test ./...
+```
+
+The test suite verifies that the batched affine pipeline produces byte-identical Hash160 values to the reference scalar-multiplication path, catching silent math bugs.
+
+## Data files (`data/`)
+
+| File | Description |
+|---|---|
+| `hash160s.json` | Array of hex-encoded Hash160 targets, one per wallet (primary input) |
+| `ranges.json` | Array of `{min, max}` hex-bounded key ranges, aligned 1-to-1 with `hash160s.json` |
+| `wallets.json` | Array of Bitcoin addresses (fallback; conversion path not implemented) |
+| `progress_<N>.json` | Searched intervals for wallet N — auto-created, not committed |
