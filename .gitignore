@@ -1,0 +1,15 @@
+# Compiled binaries
+/bitcoin_finder
+/bitcoin_finder.exe
+/bitcoin_finder_progress
+
+# Go test binaries and profiles
+*.test
+*.prof
+
+# Runtime search progress (per-wallet, machine-specific)
+data/progress_*.json
+data/progress_*.json_
+
+# Found keys
+found_key_*.txt
